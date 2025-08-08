@@ -1,6 +1,7 @@
 from fractions import Fraction
 from mido import MidiFile
 import re
+import math
 
 NOTE_TO_PC = {
     'C': 0, 'C#': 1, 'Db': 1,
@@ -11,6 +12,68 @@ NOTE_TO_PC = {
     'A': 9, 'A#': 10, 'Bb': 10,
     'B': 11, 'Cb': 11
 }
+
+# ---------------------------------------------------------------------------
+# New relative‑notation helpers
+# ---------------------------------------------------------------------------
+
+def _directional_pitch_tokens(intervals: list[int]) -> list[str]:
+    """Return ['S'|'U'|'D'] tokens aligned with `intervals`."""
+    tokens = ['S']  # first note has no previous reference
+    for diff in intervals[1:]:
+        if diff > 0:
+            tokens.append('U')
+        elif diff < 0:
+            tokens.append('D')
+        else:
+            tokens.append('S')
+    return tokens
+
+def _directional_rhythm_tokens(ratios: list[Fraction]) -> list[str]:
+    """Return ['E'|'L'|'S'] tokens (Equal/Longer/Shorter) aligned with `ratios`."""
+    tokens = ['E']  # first duration ratio is by definition 1 (Equal)
+    for r in ratios[1:]:
+        if r > 1:
+            tokens.append('L')
+        elif r < 1:
+            tokens.append('S')
+        else:
+            tokens.append('E')
+    return tokens
+
+def _log_pitch_tokens(intervals: list[int]) -> list[str]:
+    """
+    Log‑bucket pitch differences.
+    U/D prefix for sign, magnitude = round(log2(|diff|+1)).
+    0‑difference -> '0'.
+    """
+    tokens = ['0']
+    for diff in intervals[1:]:
+        if diff == 0:
+            tokens.append('0')
+            continue
+        sign = 'U' if diff > 0 else 'D'
+        mag = int(round(math.log2(abs(diff) + 1)))
+        tokens.append(f'{sign}{mag}')
+    return tokens
+
+def _log_rhythm_tokens(ratios: list[Fraction]) -> list[str]:
+    """
+    Log‑bucket IOI ratios.
+    L/S prefix for >1 or <1, magnitude = round(|log2(ratio)|).
+    ratio==1 -> '0'.
+    """
+    tokens = ['0']
+    for r in ratios[1:]:
+        if r == 1:
+            tokens.append('0')
+            continue
+        val = float(r)
+        sign = 'L' if val > 1 else 'S'
+        mag = int(round(abs(math.log2(val))))
+        tokens.append(f'{sign}{mag}')
+    return tokens
+
 
 def get_key_pc(key_str):
     if key_str.endswith('m'):
@@ -60,6 +123,7 @@ def quantize_duration(raw_whole, standard_list):
     return best
 
 def midi(input_file):
+    absolute_pitches = []
     mid = MidiFile(input_file)
     key_pc = None
     is_minor = False
@@ -92,6 +156,7 @@ def midi(input_file):
             else:
                 interval = note_abs - prev_note_abs
             intervals.append(interval)
+            absolute_pitches.append(note_abs)
             raw_durations.append(None)
             idx = len(intervals) - 1
             active_notes.setdefault(note_abs, []).append((timestamp, idx))
@@ -125,7 +190,19 @@ def midi(input_file):
                 ratios.append(curr / prev)
             prev = curr
 
-    return intervals, ratios
+    dir_pitch_tokens   = _directional_pitch_tokens(intervals)
+    dir_rhythm_tokens  = _directional_rhythm_tokens(ratios)
+    log_pitch_tokens   = _log_pitch_tokens(intervals)
+    log_rhythm_tokens  = _log_rhythm_tokens(ratios)
+
+    return (intervals,
+            ratios,
+            absolute_pitches,
+            quantized_wholes,
+            dir_pitch_tokens,
+            dir_rhythm_tokens,
+            log_pitch_tokens,
+            log_rhythm_tokens)
 
 def extract_abc_note_info(abc_string):
     lines = abc_string.splitlines()
@@ -202,7 +279,22 @@ def abc(input_txt):
     note_values, note_durations = extract_abc_note_info(input_txt)
     differences = get_abc_differences(note_values)
     ratios = get_abc_ratios(note_durations)
-    return differences, ratios
+    absolute_pitches = [get_note_value(n) for n in note_values]
+    absolute_durations = note_durations
+
+    dir_pitch_tokens   = _directional_pitch_tokens(differences)
+    dir_rhythm_tokens  = _directional_rhythm_tokens(ratios)
+    log_pitch_tokens   = _log_pitch_tokens(differences)
+    log_rhythm_tokens  = _log_rhythm_tokens(ratios)
+
+    return (differences,
+            ratios,
+            absolute_pitches,
+            absolute_durations,
+            dir_pitch_tokens,
+            dir_rhythm_tokens,
+            log_pitch_tokens,
+            log_rhythm_tokens)
 
 def kern(input_txt):
     lines = input_txt.strip().splitlines()
@@ -229,7 +321,22 @@ def kern(input_txt):
                     durations.append(duration)
     differences = [0] + [b - a for a, b in zip(notes, notes[1:])]
     ratios = [Fraction(1, 1)] + [b / a if a != 0 else Fraction(0) for a, b in zip(durations, durations[1:])]
-    return differences, ratios
+    absolute_pitches = notes
+    absolute_durations = durations
+
+    dir_pitch_tokens   = _directional_pitch_tokens(differences)
+    dir_rhythm_tokens  = _directional_rhythm_tokens(ratios)
+    log_pitch_tokens   = _log_pitch_tokens(differences)
+    log_rhythm_tokens  = _log_rhythm_tokens(ratios)
+
+    return (differences,
+            ratios,
+            absolute_pitches,
+            absolute_durations,
+            dir_pitch_tokens,
+            dir_rhythm_tokens,
+            log_pitch_tokens,
+            log_rhythm_tokens)
 
 def main(input_file, input_type=None):
     if input_type is None:
@@ -252,3 +359,11 @@ def main(input_file, input_type=None):
             return kern(f.read())
     else:
         raise ValueError("Unknown File Type")
+
+def extract_relative_features(input_file, input_type=None):
+    intervals, ratios, *_ , dir_pitch, dir_rhythm, log_pitch, log_rhythm = main(input_file, input_type)
+    return intervals, ratios, dir_pitch, dir_rhythm, log_pitch, log_rhythm
+
+def extract_absolute_features(input_file, input_type=None):
+    _, _, absolute_pitches, absolute_durations, *_ = main(input_file, input_type)
+    return absolute_pitches, absolute_durations
